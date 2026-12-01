@@ -1385,4 +1385,42 @@ mod tests {
             )
             .for_each(|(left, &right)| assert_eq!(left.index, right));
     }
+
+
+    #[test]
+    fn nested_state_keeps_vmxon_only_header() {
+        // A guest in VMX operation with no current VMCS reports only the
+        // header, with vmxon_pa set. Dropping it leaves the restored vCPU out
+        // of VMX operation.
+        let mut state = KvmNestedStateBuffer::empty();
+        state.format = KVM_STATE_NESTED_FORMAT_VMX as u16;
+        state.size = std::mem::size_of::<kvm_nested_state>() as u32;
+        // SAFETY: the VMX format selects the vmx union member.
+        unsafe { state.hdr.vmx.vmxon_pa = 0x1000 };
+        assert!(has_nested_state(&state));
+
+        // No VMX operation at all: the header carries nothing to restore.
+        // SAFETY: the VMX format selects the vmx union member.
+        unsafe { state.hdr.vmx.vmxon_pa = u64::MAX };
+        assert!(!has_nested_state(&state));
+    }
+
+    #[test]
+    fn nested_state_keeps_variable_size_buffers() {
+        let mut state = KvmNestedStateBuffer::empty();
+        state.format = KVM_STATE_NESTED_FORMAT_VMX as u16;
+        state.size = (std::mem::size_of::<kvm_nested_state>() + 8) as u32;
+        // SAFETY: the VMX format selects the vmx union member.
+        unsafe { state.hdr.vmx.vmxon_pa = u64::MAX };
+        assert!(has_nested_state(&state));
+    }
+
+    #[test]
+    fn nested_state_skips_svm_header_only() {
+        // SVM has no VMXON equivalent; a header-only buffer is not state.
+        let mut state = KvmNestedStateBuffer::empty();
+        state.format = kvm_bindings::KVM_STATE_NESTED_FORMAT_SVM as u16;
+        state.size = std::mem::size_of::<kvm_nested_state>() as u32;
+        assert!(!has_nested_state(&state));
+    }
 }
