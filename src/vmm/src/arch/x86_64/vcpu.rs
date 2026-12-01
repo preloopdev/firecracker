@@ -10,8 +10,9 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use kvm_bindings::{
-    CpuId, KVM_MAX_CPUID_ENTRIES, KVM_MAX_MSR_ENTRIES, Msrs, Xsave, kvm_debugregs, kvm_lapic_state,
-    kvm_mp_state, kvm_regs, kvm_sregs, kvm_vcpu_events, kvm_xcrs, kvm_xsave, kvm_xsave2,
+    CpuId, KVM_MAX_CPUID_ENTRIES, KVM_MAX_MSR_ENTRIES, KVM_STATE_NESTED_FORMAT_VMX, Msrs, Xsave,
+    kvm_debugregs, kvm_lapic_state, kvm_mp_state, kvm_nested_state, kvm_regs, kvm_sregs,
+    kvm_vcpu_events, kvm_xcrs, kvm_xsave, kvm_xsave2, nested::KvmNestedStateBuffer,
 };
 use kvm_ioctls::{VcpuExit, VcpuFd};
 use serde::{Deserialize, Serialize};
@@ -67,6 +68,8 @@ pub enum KvmVcpuError {
     VcpuGetMsr(u32),
     /// Failed to get KVM vcpu msrs: {0}
     VcpuGetMsrs(kvm_ioctls::Error),
+    /// Failed to get KVM vcpu nested state: {0}
+    VcpuGetNestedState(kvm_ioctls::Error),
     /// Failed to get KVM vcpu regs: {0}
     VcpuGetRegs(kvm_ioctls::Error),
     /// Failed to get KVM vcpu sregs: {0}
@@ -95,6 +98,8 @@ pub enum KvmVcpuError {
     VcpuSetMsrs(kvm_ioctls::Error),
     /// Failed to set all KVM MSRs for this vCPU. Only a partial write was done.
     VcpuSetMsrsIncomplete,
+    /// Failed to set KVM vcpu nested state: {0}
+    VcpuSetNestedState(kvm_ioctls::Error),
     /// Failed to set KVM vcpu regs: {0}
     VcpuSetRegs(kvm_ioctls::Error),
     /// Failed to set KVM vcpu sregs: {0}
@@ -163,6 +168,30 @@ pub struct Peripherals {
     pub pio_bus: Option<Arc<Bus>>,
     /// Mmio bus.
     pub mmio_bus: Option<Arc<Bus>>,
+}
+
+/// Returns whether a buffer filled by `KVM_GET_NESTED_STATE` holds state that
+/// must be restored with `KVM_SET_NESTED_STATE`.
+///
+/// kvm-ioctls' `VcpuFd::nested_state()` reports `None` whenever KVM returns
+/// only the fixed-size header, but the header alone carries meaningful state:
+/// a guest in VMX operation without a currently loaded VMCS reports just
+/// `hdr.vmx.vmxon_pa` there, without inflating `size`. Dropping that state
+/// leaves the restored vCPU out of VMX operation on the host while the guest
+/// kernel still believes VMX is on (that state lives in restored guest
+/// memory), so the guest never re-executes VMXON and its first VMPTRLD faults.
+/// Mirror QEMU's `nested_state_needed()` and inspect the header GPAs instead.
+fn has_nested_state(state: &KvmNestedStateBuffer) -> bool {
+    // Any variable-size data following the header is state (a current
+    // VMCS/VMCB always inflates `size`).
+    if state.size as usize > std::mem::size_of::<kvm_nested_state>() {
+        return true;
+    }
+    // The VMXON-only case described above is header-only. SVM has no VMXON
+    // equivalent, so there the header alone carries no state.
+    u32::from(state.format) == KVM_STATE_NESTED_FORMAT_VMX
+        // SAFETY: the format check selects the valid union member.
+        && unsafe { state.hdr.vmx.vmxon_pa != u64::MAX }
 }
 
 impl KvmVcpu {
@@ -625,6 +654,12 @@ impl KvmVcpu {
             None
         });
         let cpuid = self.get_cpuid()?;
+        let mut nested_state = KvmNestedStateBuffer::empty();
+        let _ = self
+            .fd
+            .nested_state(&mut nested_state)
+            .map_err(KvmVcpuError::VcpuGetNestedState)?;
+        let nested_state = has_nested_state(&nested_state).then_some(nested_state);
         let saved_msrs = self.get_msr_chunks(self.msrs_to_save.iter().copied())?;
         let vcpu_events = self
             .fd
@@ -643,6 +678,7 @@ impl KvmVcpu {
             xcrs,
             xsave,
             tsc_khz,
+            nested_state,
         })
     }
 
@@ -735,6 +771,11 @@ impl KvmVcpu {
         self.fd
             .set_lapic(&state.lapic)
             .map_err(KvmVcpuError::VcpuSetLapic)?;
+        if let Some(nested_state) = state.nested_state.as_ref() {
+            self.fd
+                .set_nested_state(nested_state)
+                .map_err(KvmVcpuError::VcpuSetNestedState)?;
+        }
         for msrs in &state.saved_msrs {
             let nmsrs = self.fd.set_msrs(msrs).map_err(KvmVcpuError::VcpuSetMsrs)?;
             if nmsrs < msrs.as_fam_struct_ref().nmsrs as usize {
@@ -814,6 +855,8 @@ pub struct VcpuState {
     pub xsave: Xsave,
     /// Tsc khz.
     pub tsc_khz: Option<u32>,
+    /// Nested guest state.
+    pub nested_state: Option<KvmNestedStateBuffer>,
 }
 
 impl Debug for VcpuState {
@@ -835,6 +878,13 @@ impl Debug for VcpuState {
             .field("xcrs", &self.xcrs)
             .field("xsave", &self.xsave)
             .field("tsc_khz", &self.tsc_khz)
+            .field(
+                "nested_state",
+                &self
+                    .nested_state
+                    .as_ref()
+                    .map(|state| (state.format, state.flags, state.size)),
+            )
             .finish()
     }
 }
@@ -873,6 +923,7 @@ mod tests {
                 xcrs: Default::default(),
                 xsave: Xsave::new(0).unwrap(),
                 tsc_khz: Some(0),
+                nested_state: None,
             }
         }
     }
@@ -1333,5 +1384,43 @@ mod tests {
                     .chain(DEFERRED_MSRS.iter()),
             )
             .for_each(|(left, &right)| assert_eq!(left.index, right));
+    }
+
+
+    #[test]
+    fn nested_state_keeps_vmxon_only_header() {
+        // A guest in VMX operation with no current VMCS reports only the
+        // header, with vmxon_pa set. Dropping it leaves the restored vCPU out
+        // of VMX operation.
+        let mut state = KvmNestedStateBuffer::empty();
+        state.format = KVM_STATE_NESTED_FORMAT_VMX as u16;
+        state.size = std::mem::size_of::<kvm_nested_state>() as u32;
+        // SAFETY: the VMX format selects the vmx union member.
+        unsafe { state.hdr.vmx.vmxon_pa = 0x1000 };
+        assert!(has_nested_state(&state));
+
+        // No VMX operation at all: the header carries nothing to restore.
+        // SAFETY: the VMX format selects the vmx union member.
+        unsafe { state.hdr.vmx.vmxon_pa = u64::MAX };
+        assert!(!has_nested_state(&state));
+    }
+
+    #[test]
+    fn nested_state_keeps_variable_size_buffers() {
+        let mut state = KvmNestedStateBuffer::empty();
+        state.format = KVM_STATE_NESTED_FORMAT_VMX as u16;
+        state.size = (std::mem::size_of::<kvm_nested_state>() + 8) as u32;
+        // SAFETY: the VMX format selects the vmx union member.
+        unsafe { state.hdr.vmx.vmxon_pa = u64::MAX };
+        assert!(has_nested_state(&state));
+    }
+
+    #[test]
+    fn nested_state_skips_svm_header_only() {
+        // SVM has no VMXON equivalent; a header-only buffer is not state.
+        let mut state = KvmNestedStateBuffer::empty();
+        state.format = kvm_bindings::KVM_STATE_NESTED_FORMAT_SVM as u16;
+        state.size = std::mem::size_of::<kvm_nested_state>() as u32;
+        assert!(!has_nested_state(&state));
     }
 }
