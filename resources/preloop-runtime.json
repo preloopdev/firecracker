@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "runtime_version": "v1.17.0-preloop.1",
+  "runtime_version": "v1.17.0-preloop.2",
   "source_repository": "preloopdev/firecracker",
   "source_branch": "preloop/runtime-v1.17.0",
   "upstream_repository": "firecracker-microvm/firecracker",
